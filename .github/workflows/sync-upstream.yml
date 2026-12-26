@@ -1,17 +1,12 @@
 name: Sync from upstream make-all/tuya-local
 
-# Rebuilds this fork's `main` from upstream make-all/tuya-local, then
-# re-applies the CADO device overlay (the 6 yamls this fork adds) from the
-# `cado-overlay` branch. Validates against the rebuilt tree before pushing.
+# Rebuilds this fork's `main` from upstream make-all/tuya-local. The frozen
+# fork tip supplies .github/workflows/ and edits to the four Python files below.
+# CADO device configs come from `cado-overlay`. Other fork-only changes
+# are discarded. The lease guards against main moving after checkout.
 #
-# Why not a plain merge: upstream has none of the CADO files and moves fast
-# (hundreds of commits). A merge would create noise and risk drift. Instead we
-# hard-reset main to upstream and re-stack the overlay — deterministic and clean.
-#
-# The lease guards against main moving after checkout. Only .github/workflows/
-# comes from the observed fork tip. CADO files come from cado-overlay, so a
-# successful rebuild drops any other fork-only changes already on main,
-# including code that caused a previous run's lease to fail.
+# A missing base or a merge conflict requires manual review. A clean merge
+# can still change Python behavior. The sync check covers device configs only.
 
 on:
   schedule:
@@ -57,14 +52,24 @@ jobs:
         run: |
           FORK_SHA=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
           UPSTREAM_SHA=$(git rev-parse upstream/main)
-          CURRENT_BASE=$(git log "$FORK_SHA" --grep="sync-base:" -1 --pretty=%B 2>/dev/null | grep -oE 'sync-base:[0-9a-f]+' | cut -d: -f2 || echo "")
+          # Each rebuild records its sole parent. Ignore markers on merged
+          # branches and never fall back past a malformed sync record.
+          SYNC=$(git log --first-parent -1 --grep='^sync-base:' --format='%P%n%B' "$FORK_SHA")
+          read -r SYNC_PARENT <<< "$SYNC"
+          MARKER=$(sed -n '/^sync-base:/p' <<< "$SYNC")
+          CURRENT_BASE=${MARKER#sync-base:}
+          if [[ ! "$CURRENT_BASE" =~ ^[0-9a-f]{40}$ || "$CURRENT_BASE" != "$SYNC_PARENT" ]] ||
+             ! git merge-base --is-ancestor "$CURRENT_BASE" "$UPSTREAM_SHA"; then
+            echo "::error::Missing or invalid sync-base. Check the last sync commit and upstream history."
+            exit 1
+          fi
           echo "fork_sha=$FORK_SHA" >> "$GITHUB_OUTPUT"
           echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
           echo "current_base=$CURRENT_BASE" >> "$GITHUB_OUTPUT"
-          UPSTREAM_VER=$(git show upstream/main:custom_components/tuya_local/manifest.json | python3 -c "import json,sys;print(json.load(sys.stdin)['version'])")
+          UPSTREAM_VER=$(git show "$UPSTREAM_SHA:custom_components/tuya_local/manifest.json" | python3 -c "import json,sys;print(json.load(sys.stdin)['version'])")
           echo "upstream_ver=$UPSTREAM_VER" >> "$GITHUB_OUTPUT"
           echo "Upstream main: $UPSTREAM_SHA (v$UPSTREAM_VER)"
-          echo "Current fork base: ${CURRENT_BASE:-unknown}"
+          echo "Current fork base: $CURRENT_BASE"
 
       - name: Skip if already up to date
         id: gate
@@ -87,8 +92,53 @@ jobs:
 
       - name: Rebuild main on upstream + re-apply overlay
         if: steps.gate.outputs.proceed == 'true'
+        env:
+          CURRENT_BASE: ${{ steps.ver.outputs.current_base }}
+          FORK_SHA: ${{ steps.ver.outputs.fork_sha }}
+          UPSTREAM_SHA: ${{ steps.ver.outputs.upstream_sha }}
         run: |
-          git reset --hard upstream/main
+          git reset --hard "$UPSTREAM_SHA"
+          # Compare exact tree entries so a directory cannot expand this list.
+          paths=(
+            custom_components/tuya_local/device.py
+            custom_components/tuya_local/diagnostics.py
+            tests/test_device.py
+            tests/test_diagnostics.py
+          )
+          for path in "${paths[@]}"; do
+            base=$(git ls-tree "$CURRENT_BASE" -- "$path")
+            fork=$(git ls-tree "$FORK_SHA" -- "$path")
+            upstream=$(git ls-tree "$UPSTREAM_SHA" -- "$path")
+            if [[ "$fork" == "$base" || "$fork" == "$upstream" ]]; then
+              continue
+            fi
+            for entry in "$base" "$fork" "$upstream"; do
+              if [[ -n "$entry" && "$entry" != 100* ]]; then
+                echo "::error file=$path::Expected a regular file"
+                exit 1
+              fi
+            done
+            if [[ "$upstream" == "$base" ]]; then
+              git restore --source="$FORK_SHA" --staged --worktree -- "$path"
+              continue
+            fi
+
+            # Both sides changed. Merge committed blobs directly, independent
+            # of merge drivers. Conflicts and missing inputs require review.
+            if ! merged=$(git merge-file --object-id \
+              "$UPSTREAM_SHA:$path" "$CURRENT_BASE:$path" "$FORK_SHA:$path"); then
+              echo "::error file=$path::Cannot merge fork and upstream changes"
+              exit 1
+            fi
+            # Carry over a change to the executable bit from either side.
+            mode=${upstream%% *}
+            if [[ "$mode" == "${base%% *}" ]]; then
+              mode=${fork%% *}
+            fi
+            git update-index --cacheinfo "$mode,$merged,$path"
+            git checkout-index --force -- "$path"
+          done
+
           # Re-apply CADO device configs
           cp /tmp/overlay/devices/cado_*.yaml custom_components/tuya_local/devices/
           git add custom_components/tuya_local/devices/cado_*.yaml
