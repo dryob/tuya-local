@@ -798,3 +798,87 @@ async def test_refresh_error_914_stays_quiet_when_rotating_protocols(
         await subject.async_refresh()
 
     assert caplog.text == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        OSError("private connection details"),
+        {"Err": "901", "Error": "private error", "Payload": "private payload"},
+        {"Err": "902"},
+    ],
+)
+async def test_write_reports_exhausted_retries(subject, mock_api, mocker, failure):
+    from homeassistant.exceptions import HomeAssistantError
+
+    subject._cached_state = {"1": "old", "updated_at": time()}
+    write = mock_api().set_multiple_values
+    write.side_effect = [failure] * 3
+
+    with pytest.raises(HomeAssistantError) as exc:
+        await subject.async_set_property("1", "private value")
+
+    assert str(exc.value) == "Failed to update device state."
+    assert (
+        write.call_args_list == [mocker.call({"1": "private value"}, nowait=True)] * 3
+    )
+    assert subject._api_working_protocol_failures == 1
+    assert subject._cached_state == {"updated_at": 0}
+    assert subject._pending_updates == {}
+
+
+@pytest.mark.asyncio
+async def test_write_retries_error_before_marking_nowait_success(subject, mock_api):
+    sent = []
+
+    def write(properties, nowait):
+        sent.append(subject._pending_updates["1"]["sent"])
+        if len(sent) == 1:
+            return {"Err": "901", "Error": "Connection failed"}
+        return None
+
+    subject._api_working_protocol_failures = 1
+    mock_api().set_multiple_values.side_effect = write
+
+    await subject.async_set_properties({"1": True})
+
+    assert sent == [False, False]
+    assert subject._pending_updates["1"]["sent"]
+    assert subject._api_working_protocol_failures == 0
+
+
+@pytest.mark.asyncio
+async def test_cancelled_write_is_not_retried(subject, mock_api):
+    mock_api().set_multiple_values.side_effect = asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await subject.async_set_property("1", True)
+
+    mock_api().set_multiple_values.assert_called_once_with({"1": True}, nowait=True)
+    mock_api().set_socketPersistent.assert_not_called()
+    assert subject._api_working_protocol_failures == 0
+    assert not subject._pending_updates["1"]["sent"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_error_exhausts_retries_without_raising(subject, mock_api):
+    subject._cached_state = {"1": True, "updated_at": time()}
+    mock_api().status.return_value = {"Err": "901", "Error": "Connection failed"}
+
+    await subject.async_refresh()
+
+    assert mock_api().status.call_count == 3
+    assert subject._api_working_protocol_failures == 1
+    assert not subject.has_returned_state
+
+
+@pytest.mark.asyncio
+async def test_refresh_error_900_still_marks_device_reachable(subject, mock_api):
+    mock_api().status.return_value = {"Err": "900", "Error": "No data"}
+
+    await subject.async_refresh()
+
+    mock_api().status.assert_called_once()
+    assert subject.has_returned_state
+    assert subject._api_working_protocol_failures == 0
