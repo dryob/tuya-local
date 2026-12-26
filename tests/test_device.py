@@ -402,6 +402,50 @@ def test_set_values(subject, mock_api):
     # subject._lock.release.assert_called_once()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", ["new", "old"])
+async def test_update_replaced_while_waiting_for_api_lock(
+    subject, mock_api, mocker, replacement
+):
+    clock = mocker.patch("custom_components.tuya_local.device.time", return_value=10)
+    subject._add_properties_to_pending_updates({"1": "old", "2": True})
+
+    async with subject._api_lock:
+        # Run up to the lock so the first batch has already been selected.
+        sending = asyncio.create_task(subject._send_pending_updates(), eager_start=True)
+        assert not sending.done()
+        subject._add_properties_to_pending_updates({"1": replacement})
+        clock.return_value = 11
+    await sending
+
+    mock_api().set_multiple_values.assert_called_once_with(
+        {"1": "old", "2": True}, nowait=True
+    )
+    assert subject._pending_updates == {
+        "1": {"value": replacement, "updated_at": 10, "sent": False},
+        "2": {"value": True, "updated_at": 11, "sent": True},
+    }
+
+    await subject._send_pending_updates()
+    mock_api().set_multiple_values.assert_called_with({"1": replacement}, nowait=True)
+    assert subject._pending_updates["1"]["sent"]
+
+
+@pytest.mark.asyncio
+async def test_update_replaced_during_api_call(subject, mock_api):
+    def replace_update(properties, nowait):
+        subject._add_properties_to_pending_updates({"1": True})
+
+    subject._add_properties_to_pending_updates({"1": False})
+    mock_api().set_multiple_values.side_effect = replace_update
+    await subject._send_pending_updates()
+
+    mock_api().set_multiple_values.assert_called_once_with({"1": False}, nowait=True)
+    assert not subject._pending_updates["1"]["sent"]
+    subject._remove_properties_from_pending_updates({"1": True})
+    assert subject.get_property("1") is True
+
+
 def test_pending_updates_cleared_on_receipt(subject):
     # Set up the preconditions
     now = time()
