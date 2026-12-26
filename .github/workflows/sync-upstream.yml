@@ -7,6 +7,11 @@ name: Sync from upstream make-all/tuya-local
 # Why not a plain merge: upstream has none of the CADO files and moves fast
 # (hundreds of commits). A merge would create noise and risk drift. Instead we
 # hard-reset main to upstream and re-stack the overlay — deterministic and clean.
+#
+# The lease guards against main moving after checkout. Only .github/workflows/
+# comes from the observed fork tip. CADO files come from cado-overlay, so a
+# successful rebuild drops any other fork-only changes already on main,
+# including code that caused a previous run's lease to fail.
 
 on:
   schedule:
@@ -50,8 +55,10 @@ jobs:
       - name: Capture versions
         id: ver
         run: |
+          FORK_SHA=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
           UPSTREAM_SHA=$(git rev-parse upstream/main)
-          CURRENT_BASE=$(git log main --grep="sync-base:" -1 --pretty=%B 2>/dev/null | grep -oE 'sync-base:[0-9a-f]+' | cut -d: -f2 || echo "")
+          CURRENT_BASE=$(git log "$FORK_SHA" --grep="sync-base:" -1 --pretty=%B 2>/dev/null | grep -oE 'sync-base:[0-9a-f]+' | cut -d: -f2 || echo "")
+          echo "fork_sha=$FORK_SHA" >> "$GITHUB_OUTPUT"
           echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
           echo "current_base=$CURRENT_BASE" >> "$GITHUB_OUTPUT"
           UPSTREAM_VER=$(git show upstream/main:custom_components/tuya_local/manifest.json | python3 -c "import json,sys;print(json.load(sys.stdin)['version'])")
@@ -90,7 +97,7 @@ jobs:
           # rejected on push ("refusing to allow a GitHub App to create or
           # update workflow"). Workflow changes ship manually via PAT.
           rm -rf .github/workflows
-          git checkout origin/main -- .github/workflows
+          git checkout "${{ steps.ver.outputs.fork_sha }}" -- .github/workflows
           git add -A .github/workflows
           echo "Re-applied $(ls custom_components/tuya_local/devices/cado_*.yaml | wc -l) CADO files; workflows frozen to fork main"
 
@@ -112,12 +119,14 @@ jobs:
 
       - name: Commit + push rebuilt main
         if: steps.gate.outputs.proceed == 'true'
+        env:
+          FORK_SHA: ${{ steps.ver.outputs.fork_sha }}
         run: |
           git commit -m "Sync upstream make-all/tuya-local @ v${{ steps.ver.outputs.upstream_ver }} + CADO overlay
 
           sync-base:${{ steps.ver.outputs.upstream_sha }}
           Re-applied 6 CADO device configs. Validated: tests/test_device_config.py passed."
-          git push -f origin main
+          git push --force-with-lease="refs/heads/main:${FORK_SHA:?missing fork main SHA}" origin HEAD:refs/heads/main
           echo "Pushed rebuilt main."
 
       - name: Create/refresh release
