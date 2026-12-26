@@ -91,41 +91,27 @@ class TuyaLocalDevice(object):
         self._api_working_protocol_failures = 0
         self.dev_id = dev_id
         self.dev_cid = dev_cid
+        self._hass = hass
+        # TinyTuya's local_key can change during a session. Match the configured
+        # endpoint, including the protocol that will be set on the shared API.
+        self._gateway_endpoint = (dev_id, address, local_key, protocol_version)
         try:
+            owner = None if name == "Test" else next(self._gateway_users(), None)
+            if owner is None:
+                self._gateway = tinytuya.Device(dev_id, address, local_key)
+                self._api_lock = asyncio.Lock()
+            else:
+                self._gateway = owner._gateway
+                self._api_lock = owner._api_lock
+
             if dev_cid:
-                if hass.data[DOMAIN].get(dev_id) and name != "Test":
-                    parent = hass.data[DOMAIN][dev_id]["tuyadevice"]
-                    parent_lock = hass.data[DOMAIN][dev_id].get(
-                        "tuyadevicelock", asyncio.Lock()
-                    )
-                else:
-                    parent = tinytuya.Device(dev_id, address, local_key)
-                    parent_lock = asyncio.Lock()
-                    if name != "Test":
-                        hass.data[DOMAIN][dev_id] = {
-                            "tuyadevice": parent,
-                            "tuyadevicelock": parent_lock,
-                        }
                 self._api = tinytuya.Device(
                     dev_cid,
                     cid=dev_cid,
-                    parent=parent,
+                    parent=self._gateway,
                 )
-                self._api_lock = parent_lock
             else:
-                if hass.data[DOMAIN].get(dev_id) and name != "Test":
-                    self._api = hass.data[DOMAIN][dev_id]["tuyadevice"]
-                    self._api_lock = hass.data[DOMAIN][dev_id].get(
-                        "tuyadevicelock", asyncio.Lock()
-                    )
-                else:
-                    self._api = tinytuya.Device(dev_id, address, local_key)
-                    self._api_lock = asyncio.Lock()
-                    if name != "Test":
-                        hass.data[DOMAIN][dev_id] = {
-                            "tuyadevice": self._api,
-                            "tuyadevicelock": self._api_lock,
-                        }
+                self._api = self._gateway
         except BaseException as e:
             _LOGGER.error(
                 "%s: %s while initialising device %s",
@@ -152,8 +138,6 @@ class TuyaLocalDevice(object):
         self._temporary_poll = False
         self._reset_cached_state()
 
-        self._hass = hass
-
         # API calls to update Tuya devices are asynchronous and non-blocking.
         # This means you can send a change and immediately request an updated
         # state (like HA does), but because it has not yet finished processing
@@ -170,6 +154,30 @@ class TuyaLocalDevice(object):
         self._SINGLE_PROTO_CONNECTION_ATTEMPTS = 3
         # The number of failures from a working protocol before retrying other protocols.
         self._AUTO_FAILURE_RESET_COUNT = 10
+
+    def _gateway_users(self):
+        """Find other owners in the entries published by setup_device."""
+        # A direct gateway entry can be unloaded independently of its children.
+        # Snapshot the buckets because setup runs in the executor.
+        for entry in self._hass.data.get(DOMAIN, {}).copy().values():
+            if not isinstance(entry, dict):
+                continue
+            device = entry.get("device")
+            if (
+                isinstance(device, TuyaLocalDevice)
+                and device is not self
+                and device._gateway_endpoint == self._gateway_endpoint
+            ):
+                yield device
+
+    def _stop_connection(self):
+        """Keep a shared gateway connected until its last user stops."""
+        if self.dev_cid:
+            self._api.set_socketPersistent(False)
+        if self._hass.is_stopping or not any(
+            owner._gateway is self._gateway for owner in self._gateway_users()
+        ):
+            self._gateway.set_socketPersistent(False)
 
     @property
     def name(self):
@@ -224,9 +232,7 @@ class TuyaLocalDevice(object):
         self._children.clear()
         self._force_dps.clear()
         if self._refresh_task:
-            self._api.set_socketPersistent(False)
-            if self._api.parent:
-                self._api.parent.set_socketPersistent(False)
+            self._stop_connection()
             await self._refresh_task
         _LOGGER.debug("Monitor loop for %s stopped", self.name)
         self._refresh_task = None
@@ -310,9 +316,7 @@ class TuyaLocalDevice(object):
         finally:
             # Ensure the persistent connection is closed when the loop exits
             # and device appears as unavailable
-            self._api.set_socketPersistent(False)
-            if self._api.parent:
-                self._api.parent.set_socketPersistent(False)
+            self._stop_connection()
             self._reset_cached_state()
 
     @property
@@ -448,9 +452,7 @@ class TuyaLocalDevice(object):
                 # Close the persistent connection when exiting the loop
                 persist = False
                 _LOGGER.debug("%s receive loop interrupted", self.name)
-                self._api.set_socketPersistent(False)
-                if self._api.parent:
-                    self._api.parent.set_socketPersistent(False)
+                self._stop_connection()
                 raise
             except BaseException as t:
                 _LOGGER.exception(
@@ -471,9 +473,7 @@ class TuyaLocalDevice(object):
                 await asyncio.sleep(5 if force_backoff else 0.1)
 
         # Close the persistent connection when exiting the loop
-        self._api.set_socketPersistent(False)
-        if self._api.parent:
-            self._api.parent.set_socketPersistent(False)
+        self._stop_connection()
 
     def set_detected_product_id(self, product_id):
         self._product_ids.append(product_id)
@@ -891,6 +891,15 @@ async def async_delete_device(hass: HomeAssistant, config: dict):
     device = device_entry.get("device")
     if device is not None:
         await device.async_stop()
+        # TinyTuya registers each child by id. A reload may already have
+        # replaced that registration while we were waiting for the monitor.
+        if device.dev_cid:
+            children = device._gateway.children
+            if children.get(device.dev_cid) is device._api:
+                del children[device.dev_cid]
+        device._stop_connection()
+        if domain_data.get(device_id) is not device_entry:
+            return
         device_entry.pop("device", None)
     device_entry.pop("tuyadevice", None)
     device_entry.pop("tuyadevicelock", None)
