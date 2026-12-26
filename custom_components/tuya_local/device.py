@@ -649,6 +649,8 @@ class TuyaLocalDevice(object):
 
     async def _send_pending_updates(self):
         pending_properties = self._get_unsent_properties()
+        # Keep the original entries across the API lock wait and any retries.
+        updates = self._pending_updates.copy()
 
         _LOGGER.debug(
             "%s sending dps update: %s",
@@ -657,18 +659,21 @@ class TuyaLocalDevice(object):
         )
 
         await self._retry_on_failed_connection(
-            lambda: self._set_values(pending_properties),
+            lambda: self._set_values(pending_properties, updates),
             "Failed to update device state.",
         )
 
-    def _set_values(self, properties):
+    def _set_values(self, properties, updates=None):
+        if updates is None:
+            updates = self._pending_updates.copy()
         self._api.set_multiple_values(properties, nowait=True)
         now = time()
         self._last_connection = now
-        pending_updates = self._get_pending_updates()
-        for key in properties.keys():
-            pending_updates[key]["updated_at"] = now
-            pending_updates[key]["sent"] = True
+        for key in properties:
+            update = updates.get(key)
+            if update is not None and self._pending_updates.get(key) is update:
+                update["updated_at"] = now
+                update["sent"] = True
 
     async def _retry_on_failed_connection(self, func, error_message):
         if self._api_protocol_version_index is None:
