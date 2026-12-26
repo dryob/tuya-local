@@ -1,7 +1,9 @@
 """Tests for the datetime entity."""
 
+from base64 import b64decode, b64encode
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, Mock
+from zoneinfo import ZoneInfo
 
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
@@ -13,6 +15,9 @@ from custom_components.tuya_local.const import (
     DOMAIN,
 )
 from custom_components.tuya_local.datetime import TuyaLocalDateTime, async_setup_entry
+from custom_components.tuya_local.helpers.device_config import get_config
+
+from .helpers import mock_device
 
 
 @pytest.mark.asyncio
@@ -88,6 +93,89 @@ async def test_init_entry_fails_if_config_is_missing(hass):
     except ValueError:
         pass
     m_add_entities.assert_not_called()
+
+
+def _configured_datetime(mocker, model, dps):
+    """Use the device profile's mappings with an in-memory DP store."""
+    config = next(
+        entity
+        for entity in get_config(model).all_entities()
+        if entity.entity == "datetime" and entity.find_dps("second").id in dps
+    )
+    device = mock_device(dps, mocker)
+    device.async_set_properties = AsyncMock(side_effect=dps.update)
+    return TuyaLocalDateTime(device, config)
+
+
+@pytest.mark.asyncio
+async def test_pni_read_leap_day(hass, mocker):
+    """Read the mapped year and local wall clock at the end of February."""
+    await hass.config.async_set_time_zone("America/New_York")
+    dps = {"118": b64encode(bytes([24, 2, 29, 23, 58, 57, 1])).decode()}
+    entity = _configured_datetime(mocker, "pni_ct45_thermostat", dps)
+
+    assert entity.native_value.tzinfo == ZoneInfo("America/New_York")
+    assert entity.state == "2024-03-01T04:58:57+00:00"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("zone", "expected"),
+    [
+        ("Asia/Taipei", [25, 1, 1, 0, 15, 30, 1]),
+        ("America/New_York", [24, 12, 31, 11, 15, 30, 1]),
+    ],
+)
+async def test_pni_write_across_new_year(hass, mocker, zone, expected):
+    """Write calendar fields in HA's time zone and preserve the clock mode."""
+    await hass.config.async_set_time_zone(zone)
+    dps = {"118": b64encode(bytes([23, 6, 5, 4, 3, 2, 1])).decode()}
+    entity = _configured_datetime(mocker, "pni_ct45_thermostat", dps)
+    value = datetime(2024, 12, 31, 16, 15, 30, tzinfo=timezone.utc)
+
+    await entity.async_set_value(value)
+
+    assert b64decode(dps["118"]) == bytes(expected)
+    assert entity.native_value == value
+
+
+@pytest.mark.asyncio
+async def test_brokton_read_unix_epoch(hass, mocker):
+    """The reset start timestamp is an instant, including when it is zero."""
+    await hass.config.async_set_time_zone("Asia/Taipei")
+    dps = {"130": 0}
+    entity = _configured_datetime(mocker, "brokton_brst12_airconditioner", dps)
+
+    assert entity.native_value == datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+async def test_brokton_unix_time_round_trip(hass, mocker):
+    """The reset end timestamp preserves an instant supplied with an offset."""
+    await hass.config.async_set_time_zone("America/New_York")
+    dps = {"131": None}
+    entity = _configured_datetime(mocker, "brokton_brst12_airconditioner", dps)
+    assert entity.native_value is None
+    value = datetime(2025, 1, 1, 0, 15, 30, tzinfo=ZoneInfo("Asia/Taipei"))
+
+    await entity.async_set_value(value)
+
+    assert dps == {"131": int(value.timestamp())}
+    assert entity.native_value == value
+
+
+@pytest.mark.asyncio
+async def test_elko_integer_seconds(mocker):
+    """The integer second DP uses the device's 2000 epoch mapping."""
+    dps = {"108": 0}
+    entity = _configured_datetime(mocker, "elko_cfmtb_thermostat", dps)
+    assert entity.native_value == datetime(2000, 1, 1, tzinfo=timezone.utc)
+
+    value = datetime(2000, 1, 2, 0, 0, 1, tzinfo=timezone.utc)
+    await entity.async_set_value(value)
+
+    assert dps == {"108": 86401}
+    assert entity.native_value == value
 
 
 def _make_dp(name, value=None):
