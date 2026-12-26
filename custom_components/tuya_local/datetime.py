@@ -3,10 +3,10 @@ Setup for Tuya datetime entities
 """
 
 import logging
-import time
 from datetime import datetime, timedelta, timezone
 
 from homeassistant.components.datetime import DateTimeEntity
+from homeassistant.util import dt as dt_util
 
 from .device import TuyaLocalDevice
 from .entity import TuyaLocalEntity
@@ -67,7 +67,7 @@ class TuyaLocalDateTime(TuyaLocalEntity, DateTimeEntity):
         tz = timezone.utc
         if self._year_dps:
             year = self._year_dps.get_value(self._device)
-            tz = time.now().astimezone().tzinfo
+            tz = dt_util.get_default_time_zone()
         if self._month_dps:
             month = self._month_dps.get_value(self._device)
         if self._day_dps:
@@ -78,6 +78,9 @@ class TuyaLocalDateTime(TuyaLocalEntity, DateTimeEntity):
             minutes = self._minute_dps.get_value(self._device)
         if self._second_dps:
             seconds = self._second_dps.get_value(self._device)
+            if isinstance(seconds, datetime):
+                # unixtime DPs use datetime.fromtimestamp() in the host time zone.
+                return seconds.astimezone(timezone.utc)
         if (
             year is None
             and month is None
@@ -87,27 +90,24 @@ class TuyaLocalDateTime(TuyaLocalEntity, DateTimeEntity):
             and seconds is None
         ):
             return None
-        year = year or 1970
-        month = month or 1
-        days = (day or 1) - 1
-        hours = hours or 0
-        minutes = minutes or 0
-        seconds = seconds or 0
+        year = int(year or 1970)
+        month = int(month or 1)
         delta = timedelta(
-            days=int(days),
-            hours=int(hours),
-            minutes=int(minutes),
-            seconds=int(seconds),
+            days=int(day or 1) - 1,
+            hours=int(hours or 0),
+            minutes=int(minutes or 0),
+            seconds=int(seconds or 0),
         )
         return datetime(year=year, month=month, day=1, tzinfo=tz) + delta
 
     async def async_set_value(self, value: datetime):
         """Set the datetime."""
         settings = {}
-        # Use Local time if split into components
         if self._year_dps:
-            tz = time.now().astimezone().tzinfo
-            value = value.astimezone(tz)
+            value = dt_util.as_local(value)
+        elif self._second_dps and self._second_dps.rawtype == "unixtime":
+            # Fold the UTC calendar fields into seconds since the Unix epoch.
+            value = dt_util.as_utc(value)
         year = value.year
         month = value.month
         day = value.day
@@ -119,7 +119,6 @@ class TuyaLocalDateTime(TuyaLocalEntity, DateTimeEntity):
             settings.update(
                 self._year_dps.get_values_to_set(self._device, year, settings)
             )
-            month = month + (year - 1970) * 12
         if self._month_dps:
             _LOGGER.info("%s setting month to %d", self.name, month)
             settings.update(
