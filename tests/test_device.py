@@ -3,7 +3,7 @@ import logging
 from time import time
 
 import pytest
-from homeassistant.core import CoreState
+from homeassistant.core import CoreState, callback
 
 from custom_components.tuya_local.const import CONF_DEVICE_ID, DOMAIN
 from custom_components.tuya_local.device import TuyaLocalDevice, async_delete_device
@@ -491,7 +491,7 @@ def test_start_starts_when_ha_running(subject, patched_hass, mocker):
     patched_hass.is_running = True
     listener = mocker.MagicMock()
     subject._startup_listener = listener
-    subject.actually_start = mocker.MagicMock()
+    subject.actually_start = callback(mocker.MagicMock())
 
     # Call the function under test
     subject.start()
@@ -504,7 +504,7 @@ def test_start_schedules_for_later_when_ha_starting(subject, patched_hass, mocke
     # Set up preconditions
     patched_hass.state = CoreState.starting
     patched_hass.is_running = False
-    subject.actually_start = mocker.MagicMock()
+    subject.actually_start = callback(mocker.MagicMock())
 
     # Call the function under test
     subject.start()
@@ -522,7 +522,7 @@ def test_start_does_nothing_when_ha_stopping(subject, patched_hass, mocker):
     # Set up preconditions
     patched_hass.is_running = True
     patched_hass.is_stopping = True
-    subject.actually_start = mocker.MagicMock()
+    subject.actually_start = callback(mocker.MagicMock())
 
     # Call the function under test
     subject.start()
