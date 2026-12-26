@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from homeassistant.components.diagnostics import REDACTED
@@ -20,6 +21,7 @@ from .const import (
     DOMAIN,
 )
 from .device import TuyaLocalDevice
+from .helpers import device_config
 from .helpers.config import get_device_id
 
 
@@ -27,25 +29,34 @@ async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> dict[str, Any]:
     """Return diagnostics for a config entry."""
-    return _async_get_diagnostics(hass, entry)
+    return await _async_get_diagnostics(hass, entry)
 
 
 async def async_get_device_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry, device_entry: DeviceEntry
 ) -> dict[str, Any]:
     """Return diagnostics for a device entry."""
-    return _async_get_diagnostics(hass, entry, device_entry)
+    return await _async_get_diagnostics(hass, entry, device_entry)
 
 
-@callback
-def _async_get_diagnostics(
+async def _async_get_diagnostics(
     hass: HomeAssistant,
     entry: ConfigEntry,
     device_entry: DeviceEntry | None = None,
 ) -> dict[str, Any]:
     """Return diagnostics for a tuya-local config entry."""
-    hass_data = hass.data[DOMAIN][get_device_id(entry.data)]
+    device = hass.data[DOMAIN][get_device_id(entry.data)]["device"]
     hostname = entry.data.get(CONF_HOST, "")
+
+    # If all entities are disabled there is no registered child from which
+    # to get the device configuration. Load it off the event loop.
+    configs = _entity_configs(device)
+    if not configs:
+        config = await hass.async_add_executor_job(
+            device_config.get_config, entry.data[CONF_TYPE]
+        )
+        if config is not None:
+            configs = list(config.all_entities())
 
     data = {
         "name": entry.title,
@@ -63,25 +74,51 @@ def _async_get_diagnostics(
     # The DeviceEntry also has interesting looking data, but this
     # integration does not publish anything to it other than some hardcoded
     # values that don't change between devices. Augment it with runtime info
-    data |= _async_device_as_dict(hass, hass_data["device"], device_entry)
+    data |= _async_device_as_dict(hass, device, device_entry, configs=configs)
 
     return data
 
 
-def redact_dps(device: TuyaLocalDevice, dps: dict[str, Any]) -> dict[str, Any]:
-    """Redact any sensitive data from a list of dps"""
-    sensitive = []
-    for entity in device._children:
-        for dp in entity._config.dps():
-            if dp.sensitive:
-                sensitive.append(dp.id)
-    return {k: (REDACTED if k in sensitive else v) for (k, v) in dps.items()}
+def _entity_configs(device: TuyaLocalDevice) -> list[device_config.TuyaEntityConfig]:
+    """Include disabled siblings from the full config used by the platform."""
+    for child in device._children:
+        config = getattr(child._config, "_device", None)
+        if isinstance(config, device_config.TuyaDeviceConfig):
+            return list(config.all_entities())
+    return [child._config for child in device._children]
+
+
+def _sensitive_dp_ids(configs: list[device_config.TuyaEntityConfig]) -> set[str]:
+    """A DP is sensitive if any entity marks it as such."""
+    return {str(dp.id) for config in configs for dp in config.dps() if dp.sensitive}
+
+
+def redact_dps(
+    device: TuyaLocalDevice,
+    dps: Mapping[str | int, Any],
+    sensitive: set[str] | None = None,
+    *,
+    pending: bool = False,
+) -> dict[str | int, Any]:
+    """Copy a DP map, keeping the original keys and pending update metadata."""
+    if sensitive is None:
+        sensitive = _sensitive_dp_ids(_entity_configs(device))
+    redacted = dict(dps)
+    for key, value in redacted.items():
+        if str(key) not in sensitive:
+            continue
+        if pending and isinstance(value, Mapping) and "value" in value:
+            redacted[key] = {**value, "value": REDACTED}
+        else:
+            redacted[key] = REDACTED
+    return redacted
 
 
 def redact_entity(
     device: TuyaLocalDevice,
     entity_unique_id: str | None,
     state_dict: dict[str, Any],
+    configs: list[device_config.TuyaEntityConfig] | None = None,
 ) -> dict[str, Any]:
     """Redact any sensitive dps from an entity's state.
 
@@ -104,10 +141,12 @@ def redact_entity(
             "entity_picture": REDACTED,
         }
 
-    for entity in device._children:
-        if entity._config.unique_id(device.unique_id) != entity_unique_id:
+    if configs is None:
+        configs = _entity_configs(device)
+    for config in configs:
+        if config.unique_id(device.unique_id) != entity_unique_id:
             continue
-        for dp in entity._config.dps():
+        for dp in config.dps():
             if not dp.sensitive:
                 continue
             names.append(dp.name)
@@ -133,8 +172,16 @@ def _async_device_as_dict(
     hass: HomeAssistant,
     device: TuyaLocalDevice,
     device_entry: DeviceEntry | None = None,
+    *,
+    configs: list[device_config.TuyaEntityConfig] | None = None,
 ) -> dict[str, Any]:
     """Represent a Tuya Local device as a dictionary."""
+    if configs is None:
+        configs = _entity_configs(device)
+    sensitive = _sensitive_dp_ids(configs)
+    status = device._api.dps_cache
+    if isinstance(status, Mapping):
+        status = redact_dps(device, status, sensitive)
 
     # Base device information, without sensitive information
     data = {
@@ -146,9 +193,11 @@ def _async_device_as_dict(
             else API_PROTOCOL_VERSIONS[device._api_protocol_version_index]
         ),
         "api_working": device._api_protocol_working,
-        "status": device._api.dps_cache,
-        "cached_state": redact_dps(device, device._cached_state),
-        "pending_state": redact_dps(device, device._pending_updates),
+        "status": status,
+        "cached_state": redact_dps(device, device._cached_state, sensitive),
+        "pending_state": redact_dps(
+            device, device._pending_updates, sensitive, pending=True
+        ),
         "connected": device._running,
         "force_dps": device._force_dps,
     }
@@ -175,6 +224,7 @@ def _async_device_as_dict(
                     device,
                     entity_entry.unique_id,
                     state.as_dict(),
+                    configs,
                 )
 
             data["home_assistant"]["entities"].append(

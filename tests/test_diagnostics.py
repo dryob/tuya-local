@@ -1,5 +1,6 @@
 """Tests for diagnostics platform"""
 
+from copy import deepcopy
 from unittest.mock import Mock
 
 import pytest
@@ -17,13 +18,31 @@ from custom_components.tuya_local.const import (
 from custom_components.tuya_local.diagnostics import (
     async_get_config_entry_diagnostics,
     async_get_device_diagnostics,
+    redact_dps,
     redact_entity,
 )
-from custom_components.tuya_local.helpers.device_config import TuyaEntityConfig
+from custom_components.tuya_local.helpers.device_config import (
+    TuyaDeviceConfig,
+    TuyaEntityConfig,
+)
+
+# Deliberately self describing. Realistic looking values get picked up by
+# secret scanners, and names containing "secret" or "password" trip ruff's S105.
+EXAMPLE_SENSITIVE_VALUE = "example-not-a-real-value"
+EXAMPLE_SNAPSHOT = "example-not-real-snapshot-data"
+
+
+@pytest.fixture
+def get_config(mocker):
+    """Keep diagnostics independent of device files on disk."""
+    return mocker.patch(
+        "custom_components.tuya_local.helpers.device_config.get_config",
+        return_value=None,
+    )
 
 
 @pytest.mark.asyncio
-async def test_config_entry_diagnostics(hass):
+async def test_config_entry_diagnostics(hass, get_config):
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={
@@ -35,16 +54,18 @@ async def test_config_entry_diagnostics(hass):
     )
     m_device = Mock()
     m_device._api_protocol_version_index = 0
+    m_device._api.dps_cache = {}
     m_device._children = []
     m_device._cached_state = {"1": "Test"}
     m_device._pending_updates = {}
     hass.data[DOMAIN] = {"test_device": {"device": m_device}}
     diag = await async_get_config_entry_diagnostics(hass, entry)
-    assert diag
+    assert diag["status"] == {}
+    assert diag["cached_state"] == {"1": "Test"}
 
 
 @pytest.mark.asyncio
-async def test_device_diagnostics(hass):
+async def test_device_diagnostics(hass, get_config):
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={
@@ -56,13 +77,14 @@ async def test_device_diagnostics(hass):
     )
     m_device = Mock()
     m_device._api_protocol_version_index = 0
+    m_device._api.dps_cache = None
     m_device._children = []
     m_device._cached_state = {"1": "Test"}
     m_device._pending_updates = {}
     hass.data[DOMAIN] = {"test_device": {"device": m_device}}
     diag = await async_get_device_diagnostics(hass, entry, m_device)
 
-    assert diag
+    assert diag["status"] is None
 
 
 @pytest.mark.asyncio
@@ -101,7 +123,8 @@ async def test_diagnostic_redaction(hass):
     m_entity._config = config
     m_device._api_protocol_version_index = 0
     m_device._children = [m_entity]
-    m_device._cached_state = {"1": "Test", "2": "secret"}
+    m_device._api.dps_cache = {1: None, 2: EXAMPLE_SENSITIVE_VALUE}
+    m_device._cached_state = {"1": "Test", "2": EXAMPLE_SENSITIVE_VALUE}
     m_device._pending_updates = {}
     hass.data[DOMAIN] = {"test_device": {"device": m_device}}
     diag = await async_get_device_diagnostics(hass, entry, m_device)
@@ -109,12 +132,123 @@ async def test_diagnostic_redaction(hass):
     assert diag["device_id"] is REDACTED
     assert diag["local_key"] is REDACTED
     assert diag["cached_state"]["2"] is REDACTED
+    assert diag["status"] == {1: None, 2: REDACTED}
+    assert m_device._api.dps_cache[2] == EXAMPLE_SENSITIVE_VALUE
 
 
-# Deliberately self describing. Realistic looking values get picked up by
-# secret scanners, and names containing "secret" or "password" trip ruff's S105.
-EXAMPLE_SENSITIVE_VALUE = "example-not-a-real-value"
-EXAMPLE_SNAPSHOT = "example-not-real-snapshot-data"
+@pytest.fixture
+def disabled_entity_device(hass, get_config):
+    """Only the disabled entity declares the sensitive DP."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_DEVICE_ID: "test_device",
+            CONF_PROTOCOL_VERSION: "auto",
+            CONF_TYPE: "synthetic",
+        },
+    )
+    config = Mock(spec=TuyaDeviceConfig)
+    active = TuyaEntityConfig(
+        config,
+        {"entity": "switch", "dps": [{"id": 1, "type": "boolean", "name": "switch"}]},
+    )
+    disabled = TuyaEntityConfig(
+        config,
+        {
+            "entity": "text",
+            "hidden": True,
+            "dps": [{"id": 2, "type": "string", "name": "value", "sensitive": True}],
+        },
+    )
+    config.all_entities.return_value = [active, disabled]
+    get_config.return_value = config
+    device = Mock(unique_id="test_device")
+    device._api_protocol_version_index = None
+    device._children = [Mock(_config=active)]
+    device._api.dps_cache = {"1": None, "2": EXAMPLE_SENSITIVE_VALUE, 3: False}
+    device._cached_state = {"1": True, 2: EXAMPLE_SENSITIVE_VALUE, "updated_at": 10}
+    device._pending_updates = {
+        1: {"value": False, "updated_at": 11, "sent": True},
+        "2": {"value": EXAMPLE_SENSITIVE_VALUE, "updated_at": 12, "sent": False},
+    }
+    hass.data[DOMAIN] = {"test_device": {"device": device}}
+    return entry, device, disabled
+
+
+def test_structured_dp_values_are_not_pending_updates(disabled_entity_device):
+    """Only pending updates have metadata outside their sensitive value."""
+    _, device, _ = disabled_entity_device
+    dps = {
+        "1": {"2": "public"},
+        2: {"value": EXAMPLE_SENSITIVE_VALUE, "other": EXAMPLE_SNAPSHOT},
+    }
+    assert redact_dps(device, dps) == {"1": {"2": "public"}, 2: REDACTED}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_active_child", [True, False])
+async def test_disabled_entity_dps_redacted(
+    hass, get_config, disabled_entity_device, with_active_child
+):
+    """Use the full configuration even when no entities are registered."""
+    entry, device, _ = disabled_entity_device
+    if not with_active_child:
+        device._children.clear()
+    original = deepcopy(
+        (device._api.dps_cache, device._cached_state, device._pending_updates)
+    )
+
+    diag = await async_get_config_entry_diagnostics(hass, entry)
+
+    assert diag["cached_state"] == {"1": True, 2: REDACTED, "updated_at": 10}
+    assert diag["pending_state"] == {
+        1: {"value": False, "updated_at": 11, "sent": True},
+        "2": {"value": REDACTED, "updated_at": 12, "sent": False},
+    }
+    assert diag["status"] == {"1": None, "2": REDACTED, 3: False}
+    assert EXAMPLE_SENSITIVE_VALUE not in str(diag)
+    assert (
+        device._api.dps_cache,
+        device._cached_state,
+        device._pending_updates,
+    ) == original
+    if with_active_child:
+        get_config.assert_not_called()
+    else:
+        get_config.assert_called_once_with("synthetic")
+
+
+@pytest.mark.asyncio
+async def test_disabled_entity_state_redacted(hass, mocker, disabled_entity_device):
+    """A remaining state for a disabled registry entry must also be redacted."""
+    entry, device, disabled = disabled_entity_device
+    device._children.clear()
+    device.get_property.return_value = EXAMPLE_SENSITIVE_VALUE
+    registry_entry = Mock(
+        entity_id="text.synthetic",
+        unique_id=disabled.unique_id(device.unique_id),
+        disabled=True,
+    )
+    mocker.patch(
+        "custom_components.tuya_local.diagnostics.er.async_entries_for_device",
+        return_value=[registry_entry],
+    )
+    state = Mock()
+    state.as_dict.return_value = {
+        "state": EXAMPLE_SENSITIVE_VALUE,
+        "attributes": {"friendly_name": "Synthetic"},
+    }
+    mocker.patch.object(type(hass.states), "get", return_value=state)
+
+    diag = await async_get_device_diagnostics(hass, entry, Mock())
+
+    entity = diag["home_assistant"]["entities"][0]
+    assert entity["disabled"] is True
+    assert entity["state"] == {
+        "state": REDACTED,
+        "attributes": {"friendly_name": "Synthetic"},
+    }
+    assert EXAMPLE_SENSITIVE_VALUE not in str(diag)
 
 
 def _device_with_sensitive_dp(dp_name: str, dp_value: str):
