@@ -320,7 +320,9 @@ async def test_failed_entry_setup_keeps_replacement(
     if failure == "constructor":
         replacement = setup_device(patched_hass, config)
         bucket = data[replacement.unique_id]
-        mocker.patch("custom_components.tuya_local.setup_device", side_effect=ValueError)
+        mocker.patch(
+            "custom_components.tuya_local.setup_device", side_effect=ValueError
+        )
     else:
         mocker.patch.object(TuyaLocalDevice, "async_refresh", replace_during_refresh)
 
@@ -392,7 +394,9 @@ async def test_refused_unload_retains_ownership_for_retry(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("during", ["platform", "stop", "stop_in_place"])
-async def test_entry_unload_keeps_replacement(patched_hass, child_entry, mocker, during):
+async def test_entry_unload_keeps_replacement(
+    patched_hass, child_entry, mocker, during
+):
     """A same-ID reload can publish a new child at either unload await."""
     entry, child, forward = child_entry
     data = patched_hass.data[DOMAIN]
