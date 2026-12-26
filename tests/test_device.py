@@ -3,10 +3,26 @@ import logging
 from time import time
 
 import pytest
+from homeassistant.const import CONF_HOST, CONF_NAME
 from homeassistant.core import CoreState, callback
 
-from custom_components.tuya_local.const import CONF_DEVICE_ID, DOMAIN
-from custom_components.tuya_local.device import TuyaLocalDevice, async_delete_device
+from custom_components.tuya_local import async_unload_entry, cleanup_failed_device
+from custom_components.tuya_local.config_flow import create_test_device
+from custom_components.tuya_local.const import (
+    CONF_DEVICE_CID,
+    CONF_DEVICE_ID,
+    CONF_LOCAL_KEY,
+    CONF_POLL_ONLY,
+    CONF_PROTOCOL_VERSION,
+    CONF_TYPE,
+    DATA_DISCOVERY,
+    DOMAIN,
+)
+from custom_components.tuya_local.device import (
+    TuyaLocalDevice,
+    async_delete_device,
+    setup_device,
+)
 
 from .const import EUROM_600_HEATER_PAYLOAD
 
@@ -74,6 +90,182 @@ def test_subdevice_unique_id_is_scoped_by_gateway(patched_hass, mock_api):
     )
 
     assert subject.unique_id == "gateway_id/child_id"
+
+
+@pytest.fixture
+def gateway_config(mock_api, mocker):
+    """Model separate TinyTuya transports and their child registrations."""
+
+    def make_api(dev_id, address=None, local_key="", *, cid=None, parent=None):
+        api = mocker.Mock(id=dev_id, children={}, address=address)
+        api.parent = parent
+        api.real_local_key = api.local_key = local_key.encode("latin1")
+        if parent is not None:
+            assert cid == dev_id
+            parent.children[dev_id] = api
+        return api
+
+    mock_api.side_effect = make_api
+    return {
+        CONF_NAME: "Gateway",
+        CONF_DEVICE_ID: "gateway_id",
+        CONF_HOST: "first.invalid",
+        CONF_LOCAL_KEY: "first",
+        CONF_PROTOCOL_VERSION: 3.3,
+        CONF_POLL_ONLY: False,
+        CONF_TYPE: "synthetic",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {CONF_HOST: "second.invalid"},
+        {CONF_LOCAL_KEY: "second"},
+        {CONF_PROTOCOL_VERSION: 3.4},
+    ],
+)
+async def test_subdevice_reconfigure_with_live_sibling(
+    patched_hass, gateway_config, change
+):
+    """Changing one endpoint must not move or disconnect unchanged siblings."""
+    config = {**gateway_config, CONF_DEVICE_CID: "one"}
+    other = {**gateway_config, CONF_DEVICE_CID: "two"}
+    first = setup_device(patched_hass, config)
+    parent = first._api.parent
+    parent.local_key = b"session"
+    sibling = setup_device(patched_hass, other)
+    assert sibling._api.parent is parent
+    assert sibling._api_lock is first._api_lock
+
+    await async_delete_device(patched_hass, config)
+    updated = {**config, **change}
+    replacement = setup_device(patched_hass, updated)
+    new_parent = replacement._api.parent
+    assert new_parent is not parent
+    assert replacement._api_lock is not first._api_lock
+    assert new_parent.address == updated[CONF_HOST]
+    assert new_parent.real_local_key == updated[CONF_LOCAL_KEY].encode()
+    assert parent.children == {"two": sibling._api}
+    parent.set_socketPersistent.assert_not_called()
+    sibling._api.status.return_value = {"dps": {"1": True}}
+    await sibling.async_refresh()
+    assert sibling.get_property("1") is True
+    assert sibling._api.parent is parent
+    assert sibling._api_lock is first._api_lock
+
+    await async_delete_device(patched_hass, other)
+    parent.set_socketPersistent.assert_called_with(False)
+    new_parent.set_socketPersistent.assert_not_called()
+    next_child = setup_device(patched_hass, {**updated, CONF_DEVICE_CID: "three"})
+    assert next_child._api.parent is new_parent
+    assert next_child._api_lock is replacement._api_lock
+
+
+@pytest.mark.asyncio
+async def test_subdevice_failed_stop_then_last_unload(
+    patched_hass, gateway_config, mocker
+):
+    """Release the child and parent only after a successful stop."""
+    config = {**gateway_config, CONF_DEVICE_CID: "one"}
+    data = patched_hass.data[DOMAIN]
+    data[DATA_DISCOVERY] = object()
+    child = setup_device(patched_hass, config)
+    parent = child._api.parent
+    stop = mocker.patch.object(
+        child, "async_stop", side_effect=RuntimeError("stop failed")
+    )
+    with pytest.raises(RuntimeError, match="stop failed"):
+        await async_delete_device(patched_hass, config)
+    assert data[child.unique_id]["device"] is child
+    assert data[child.unique_id]["tuyadevicelock"] is child._api_lock
+    assert parent.children == {"one": child._api}
+    parent.set_socketPersistent.assert_not_called()
+
+    mocker.stop(stop)
+    await async_delete_device(patched_hass, config)
+    assert set(data) == {DATA_DISCOVERY}
+    assert not parent.children
+    parent.set_socketPersistent.assert_called_with(False)
+    reloaded = setup_device(patched_hass, config)
+    assert reloaded._api.parent is not parent
+    assert reloaded._api_lock is not child._api_lock
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gateway_first", [True, False])
+async def test_direct_gateway_and_child_unload(
+    patched_hass, gateway_config, gateway_first, mocker
+):
+    """The integration pops the unloaded entry, even for a shared gateway."""
+    config = {**gateway_config, CONF_DEVICE_CID: "one"}
+    first, second = (
+        (gateway_config, config) if gateway_first else (config, gateway_config)
+    )
+    departing = setup_device(patched_hass, first)
+    staying = setup_device(patched_hass, second)
+    parent = departing._api.parent or departing._api
+    assert (staying._api.parent or staying._api) is parent
+    assert staying._api_lock is departing._api_lock
+    get_config = mocker.patch("custom_components.tuya_local.get_config")
+    get_config.return_value.all_entities.return_value = []
+    entry = mocker.Mock(data=first, entry_id="first")
+
+    # Stop the monitor while its first poll is waiting for the shared lock.
+    departing._running = True
+    departing.anticipate_property_value("1", True)
+    departing._api.status.return_value = {"dps": {"1": True}}
+    async with staying._api_lock:
+        departing._refresh_task = asyncio.create_task(
+            departing.receive_loop(), eager_start=True
+        )
+        parent.set_socketPersistent.reset_mock()
+        unload = asyncio.create_task(
+            async_unload_entry(patched_hass, entry), eager_start=True
+        )
+        assert not unload.done()
+    assert await unload
+    parent.set_socketPersistent.assert_not_called()
+    assert patched_hass.data[DOMAIN][staying.unique_id]["device"] is staying
+
+    changed = {**first, CONF_HOST: "second.invalid"}
+    reloaded = setup_device(patched_hass, changed)
+    assert (reloaded._api.parent or reloaded._api) is not parent
+    sibling = setup_device(patched_hass, {**config, CONF_DEVICE_CID: "two"})
+    assert sibling._api.parent is parent
+    assert sibling._api_lock is staying._api_lock
+
+    await async_delete_device(patched_hass, changed)
+    await async_delete_device(patched_hass, second)
+    parent.set_socketPersistent.assert_not_called()
+    await async_delete_device(patched_hass, {**config, CONF_DEVICE_CID: "two"})
+    parent.set_socketPersistent.assert_called_with(False)
+    assert not patched_hass.data[DOMAIN]
+
+
+@pytest.mark.parametrize("cid", [None, "one"])
+def test_staged_gateway_not_cached(patched_hass, gateway_config, cid):
+    """Config flow probes must not register on a live gateway or own its lock."""
+    config = {**gateway_config, CONF_DEVICE_CID: cid}
+    initial = create_test_device(patched_hass, config)
+    assert not patched_hass.data[DOMAIN]
+    live = setup_device(patched_hass, {**gateway_config, CONF_DEVICE_CID: "one"})
+    assert (initial._api.parent or initial._api) is not live._api.parent
+    probe = create_test_device(patched_hass, config)
+    assert (probe._api.parent or probe._api) is not live._api.parent
+    assert probe._api_lock is not live._api_lock
+    assert live._api.parent.children == {"one": live._api}
+
+
+def test_failed_subdevice_setup_does_not_reuse_orphan(patched_hass, gateway_config):
+    """Failed setup skips async_delete_device and pops just the scoped entry."""
+    config = {**gateway_config, CONF_DEVICE_CID: "one"}
+    failed = setup_device(patched_hass, config)
+    cleanup_failed_device(patched_hass, failed.unique_id)
+    retried = setup_device(patched_hass, config)
+    assert retried._api.parent is not failed._api.parent
+    assert retried._api_lock is not failed._api_lock
 
 
 def test_device_info(subject, mock_api):
