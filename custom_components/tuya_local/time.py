@@ -3,9 +3,11 @@ Setup for Tuya time entities
 """
 
 import logging
+import re
 from datetime import datetime, time, timedelta
 
 from homeassistant.components.time import TimeEntity
+from homeassistant.exceptions import HomeAssistantError
 
 from .device import TuyaLocalDevice
 from .entity import TuyaLocalEntity
@@ -97,8 +99,20 @@ class TuyaLocalTime(TuyaLocalEntity, TimeEntity):
         delta = timedelta(hours=int(hours), minutes=int(minutes), seconds=int(seconds))
         return (MIDNIGHT + delta).time()
 
+    def _format_hms(self, value: time) -> str:
+        """Preserve the separator and precision of the current hms DP."""
+        current = self._hms_dps.get_value(self._device)
+        if isinstance(current, str):
+            if re.fullmatch(r"\d{2}:\d{2}(:\d{2})?", current):
+                return value.strftime("%H:%M:%S")[: len(current)]
+            if re.fullmatch(r"\d{4}(\d{2})?", current):
+                return value.strftime("%H%M%S")[: len(current)]
+        raise HomeAssistantError(
+            f"Cannot determine the hms format for {self._config.config_id}"
+        )
+
     async def async_set_value(self, value: time):
-        """Set the number."""
+        """Set the time."""
         settings = {}
         hours = value.hour
         minutes = value.minute
@@ -124,11 +138,21 @@ class TuyaLocalTime(TuyaLocalEntity, TimeEntity):
             settings.update(
                 self._second_dps.get_values_to_set(self._device, seconds, settings)
             )
-        else:
+        elif not self._hms_dps:
             _LOGGER.debug(
                 "%s: Discarding unused precision: %d seconds",
                 self.name,
                 seconds,
             )
+
+        if self._hms_dps:
+            hms = self._format_hms(value)
+            settings.update(
+                self._hms_dps.get_values_to_set(self._device, hms, settings)
+            )
+            if not settings:
+                raise HomeAssistantError(
+                    f"No writable time DP for {self._config.config_id}"
+                )
 
         await self._device.async_set_properties(settings)
