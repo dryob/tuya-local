@@ -5,8 +5,13 @@ from time import time
 import pytest
 from homeassistant.const import CONF_HOST, CONF_NAME
 from homeassistant.core import CoreState, callback
+from homeassistant.exceptions import ConfigEntryNotReady
 
-from custom_components.tuya_local import async_unload_entry, cleanup_failed_device
+from custom_components.tuya_local import (
+    async_setup_entry,
+    async_unload_entry,
+    cleanup_failed_device,
+)
 from custom_components.tuya_local.config_flow import create_test_device
 from custom_components.tuya_local.const import (
     CONF_DEVICE_CID,
@@ -263,9 +268,170 @@ def test_failed_subdevice_setup_does_not_reuse_orphan(patched_hass, gateway_conf
     config = {**gateway_config, CONF_DEVICE_CID: "one"}
     failed = setup_device(patched_hass, config)
     cleanup_failed_device(patched_hass, failed.unique_id)
+    assert failed.unique_id not in patched_hass.data[DOMAIN]
+    assert not failed._api.parent.children
+    failed._api.set_socketPersistent.assert_called_once_with(False)
+    failed._api.parent.set_socketPersistent.assert_called_once_with(False)
     retried = setup_device(patched_hass, config)
     assert retried._api.parent is not failed._api.parent
     assert retried._api_lock is not failed._api_lock
+
+
+@pytest.mark.parametrize("cid", ["one", None])
+def test_failed_setup_keeps_live_child_connected(patched_hass, gateway_config, cid):
+    """A failed sibling or direct gateway entry must release only its own API."""
+    live = setup_device(patched_hass, {**gateway_config, CONF_DEVICE_CID: "two"})
+    parent = live._api.parent
+    failed = setup_device(patched_hass, {**gateway_config, CONF_DEVICE_CID: cid})
+
+    cleanup_failed_device(patched_hass, failed.unique_id)
+
+    data = patched_hass.data[DOMAIN]
+    assert failed.unique_id not in data
+    assert data[live.unique_id]["device"] is live
+    assert data[live.unique_id]["tuyadevicelock"] is live._api_lock
+    assert parent.children == {"two": live._api}
+    if cid:
+        failed._api.set_socketPersistent.assert_called_once_with(False)
+    parent.set_socketPersistent.assert_not_called()
+    live._api.set_socketPersistent.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["constructor", "refresh", "offline"])
+async def test_failed_entry_setup_keeps_replacement(
+    patched_hass, gateway_config, mocker, failure
+):
+    """Only a device returned by this setup attempt belongs to its cleanup."""
+    config = {**gateway_config, CONF_DEVICE_CID: "one"}
+    entry = mocker.Mock(data=config, options={}, title="Child")
+    mocker.patch("custom_components.tuya_local.async_start_discovery")
+    data = patched_hass.data[DOMAIN]
+    failed = replacement = bucket = None
+
+    async def replace_during_refresh(device):
+        nonlocal failed, replacement, bucket
+        failed = device
+        replacement = setup_device(patched_hass, config)
+        bucket = data[replacement.unique_id]
+        if failure == "refresh":
+            raise RuntimeError("refresh failed")
+
+    if failure == "constructor":
+        replacement = setup_device(patched_hass, config)
+        bucket = data[replacement.unique_id]
+        mocker.patch(
+            "custom_components.tuya_local.setup_device", side_effect=ValueError
+        )
+    else:
+        mocker.patch.object(TuyaLocalDevice, "async_refresh", replace_during_refresh)
+
+    with pytest.raises(ConfigEntryNotReady):
+        await async_setup_entry(patched_hass, entry)
+
+    assert data[replacement.unique_id] is bucket
+    assert bucket["device"] is replacement
+    assert bucket["tuyadevice"] is replacement._api
+    assert bucket["tuyadevicelock"] is replacement._api_lock
+    assert replacement._api.parent.children == {"one": replacement._api}
+    replacement._api.set_socketPersistent.assert_not_called()
+    replacement._api.parent.set_socketPersistent.assert_not_called()
+    if failed is not None:
+        failed._api.set_socketPersistent.assert_called_once_with(False)
+
+
+@pytest.fixture
+def child_entry(patched_hass, gateway_config, mocker):
+    """Publish one synthetic platform and a shared discovery observer."""
+    config = {**gateway_config, CONF_DEVICE_CID: "one"}
+    entry = mocker.Mock(data=config, entry_id="child")
+    child = setup_device(patched_hass, config)
+    data = patched_hass.data[DOMAIN]
+    data[child.unique_id]["reading"] = object()
+    data[DATA_DISCOVERY] = mocker.Mock()
+    get_config = mocker.patch("custom_components.tuya_local.get_config")
+    get_config.return_value.all_entities.return_value = [
+        mocker.Mock(config_id="reading", entity="sensor")
+    ]
+    forward = mocker.patch.object(
+        patched_hass.config_entries, "async_forward_entry_unload"
+    )
+    return entry, child, forward
+
+
+@pytest.mark.asyncio
+async def test_refused_unload_retains_ownership_for_retry(
+    patched_hass, child_entry, mocker
+):
+    """A platform veto leaves the device, platform data and discovery intact."""
+    entry, child, forward = child_entry
+    data = patched_hass.data[DOMAIN]
+    bucket = data[child.unique_id]
+    contents = bucket.copy()
+    discovery = data[DATA_DISCOVERY]
+    stop = mocker.spy(child, "async_stop")
+    forward.return_value = False
+
+    assert await async_unload_entry(patched_hass, entry) is False
+    forward.assert_awaited_once_with(entry, "sensor")
+    stop.assert_not_awaited()
+    assert data[child.unique_id] is bucket
+    assert bucket == contents
+    assert child._api.parent.children == {"one": child._api}
+    child._api.set_socketPersistent.assert_not_called()
+    child._api.parent.set_socketPersistent.assert_not_called()
+    assert data[DATA_DISCOVERY] is discovery
+    discovery.async_stop.assert_not_called()
+
+    forward.return_value = True
+    assert await async_unload_entry(patched_hass, entry)
+    stop.assert_awaited_once()
+    assert not child._api.parent.children
+    child._api.parent.set_socketPersistent.assert_called_with(False)
+    discovery.async_stop.assert_called_once_with()
+    assert not data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during", ["platform", "stop", "stop_in_place"])
+async def test_entry_unload_keeps_replacement(
+    patched_hass, child_entry, mocker, during
+):
+    """A same-ID reload can publish a new child at either unload await."""
+    entry, child, forward = child_entry
+    data = patched_hass.data[DOMAIN]
+    discovery = data[DATA_DISCOVERY]
+    original = data[child.unique_id]
+    replacement = bucket = None
+
+    async def replace(*args):
+        nonlocal replacement, bucket
+        replacement = setup_device(patched_hass, entry.data)
+        if during == "stop_in_place":
+            original.update(data[child.unique_id])
+            data[child.unique_id] = original
+        bucket = data[child.unique_id]
+        bucket["new_reading"] = object()
+        return True
+
+    if during == "platform":
+        forward.side_effect = replace
+    else:
+        forward.return_value = True
+        mocker.patch.object(child, "async_stop", side_effect=replace)
+
+    assert await async_unload_entry(patched_hass, entry)
+    assert data[child.unique_id] is bucket
+    assert bucket["device"] is replacement
+    assert bucket["tuyadevice"] is replacement._api
+    assert bucket["tuyadevicelock"] is child._api_lock
+    assert "new_reading" in bucket
+    assert child._api.parent.children == {"one": replacement._api}
+    child._api.set_socketPersistent.assert_called_once_with(False)
+    child._api.parent.set_socketPersistent.assert_not_called()
+    replacement._api.set_socketPersistent.assert_not_called()
+    assert data[DATA_DISCOVERY] is discovery
+    discovery.async_stop.assert_not_called()
 
 
 def test_device_info(subject, mock_api):

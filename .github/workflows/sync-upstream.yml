@@ -100,6 +100,7 @@ jobs:
           git reset --hard "$UPSTREAM_SHA"
           # Compare exact tree entries so a directory cannot expand this list.
           paths=(
+            custom_components/tuya_local/__init__.py
             custom_components/tuya_local/device.py
             custom_components/tuya_local/diagnostics.py
             tests/test_device.py

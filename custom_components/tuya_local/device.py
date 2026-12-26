@@ -179,6 +179,14 @@ class TuyaLocalDevice(object):
         ):
             self._gateway.set_socketPersistent(False)
 
+    def release_connection(self):
+        """Detach a failed or stopped device without unregistering a replacement."""
+        if self.dev_cid:
+            children = self._gateway.children
+            if children.get(self.dev_cid) is self._api:
+                del children[self.dev_cid]
+        self._stop_connection()
+
     @property
     def name(self):
         return self._name
@@ -880,27 +888,33 @@ def setup_device(hass: HomeAssistant, config: dict):
     return device
 
 
-async def async_delete_device(hass: HomeAssistant, config: dict):
+async def async_delete_device(
+    hass: HomeAssistant,
+    config: dict,
+    *,
+    owner: tuple[dict, TuyaLocalDevice | None] | None = None,
+):
+    """Delete the device captured before platform unloads, or the current owner."""
     device_id = get_device_id(config)
     _LOGGER.info("Deleting device: %s", device_id)
     domain_data = hass.data.get(DOMAIN, {})
-    device_entry = domain_data.get(device_id)
-    if device_entry is None:
-        return
+    if owner is None:
+        device_entry = domain_data.get(device_id)
+        if device_entry is None:
+            return
+        device = device_entry.get("device")
+    else:
+        device_entry, device = owner
 
-    device = device_entry.get("device")
     if device is not None:
         await device.async_stop()
-        # TinyTuya registers each child by id. A reload may already have
-        # replaced that registration while we were waiting for the monitor.
-        if device.dev_cid:
-            children = device._gateway.children
-            if children.get(device.dev_cid) is device._api:
-                del children[device.dev_cid]
-        device._stop_connection()
-        if domain_data.get(device_id) is not device_entry:
-            return
-        device_entry.pop("device", None)
+        device.release_connection()
+    if (
+        domain_data.get(device_id) is not device_entry
+        or device_entry.get("device") is not device
+    ):
+        return
+    device_entry.pop("device", None)
     device_entry.pop("tuyadevice", None)
     device_entry.pop("tuyadevicelock", None)
     # Platform setup may cache entity instances in this bucket by config_id.
