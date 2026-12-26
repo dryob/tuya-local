@@ -14,6 +14,7 @@ from homeassistant.const import (
     EVENT_HOMEASSISTANT_STOP,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.start import async_at_started
 
 from .const import (
@@ -658,15 +659,21 @@ class TuyaLocalDevice(object):
             log_json(pending_properties),
         )
 
-        await self._retry_on_failed_connection(
+        error_message = "Failed to update device state."
+        sent = await self._retry_on_failed_connection(
             lambda: self._set_values(pending_properties, updates),
-            "Failed to update device state.",
+            error_message,
         )
+        if not sent and not self._hass.is_stopping:
+            raise HomeAssistantError(error_message)
 
     def _set_values(self, properties, updates=None):
         if updates is None:
             updates = self._pending_updates.copy()
-        self._api.set_multiple_values(properties, nowait=True)
+        reply = self._api.set_multiple_values(properties, nowait=True)
+        if isinstance(reply, dict) and ("Error" in reply or "Err" in reply):
+            raise ConnectionError("Device rejected the update")
+
         now = time()
         self._last_connection = now
         for key in properties:
@@ -674,6 +681,8 @@ class TuyaLocalDevice(object):
             if update is not None and self._pending_updates.get(key) is update:
                 update["updated_at"] = now
                 update["sent"] = True
+        # A successful nowait write returns None, as does an exhausted retry loop.
+        return True
 
     async def _retry_on_failed_connection(self, func, error_message):
         if self._api_protocol_version_index is None:
@@ -714,7 +723,7 @@ class TuyaLocalDevice(object):
                     self._api_protocol_working = True
                     self._api_working_protocol_failures = 0
                     return retval
-            except BaseException as e:
+            except Exception as e:
                 _LOGGER.debug(
                     "Retrying after exception %s %s (%d/%d)",
                     type(e).__name__,
